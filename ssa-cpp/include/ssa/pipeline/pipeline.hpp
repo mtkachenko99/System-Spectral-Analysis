@@ -21,6 +21,9 @@ struct AnalysisConfig {
     bool compute_choi_williams = true;
     bool compute_born_jordan = true;
 
+    /// Enable synchrosqueezing for the STFT/adaptive-Fourier/wavelet transforms.
+    bool synchrosqueeze = false;
+
     // Transform parameters (sensible defaults; overridable by CLI/JSON).
     transforms::GaborConfig gabor{};
     transforms::AdaptiveFourierConfig adaptive_fourier{};

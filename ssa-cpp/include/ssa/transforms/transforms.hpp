@@ -32,6 +32,8 @@ struct GaborConfig {
     std::size_t fft_size = 512;
     WindowType window = WindowType::Hann;
     bool normalize_window_energy = true;
+    bool synchrosqueeze = false;  ///< reassign frequencies (FSST) to sharpen ridges
+    double sst_threshold = 1e-2;  ///< relative magnitude gate for reassignment
 };
 
 class GaborTransform final : public ITimeFrequencyTransform {
@@ -56,6 +58,8 @@ struct AdaptiveFourierConfig {
     double frequency_resolution_target = 0.0;
     double time_resolution_target = 0.0;
     bool normalize_energy = true;
+    bool synchrosqueeze = false;  ///< reassign frequencies (FSST) to sharpen ridges
+    double sst_threshold = 1e-2;  ///< relative magnitude gate for reassignment
 };
 
 class AdaptiveFourierTransform final : public ITimeFrequencyTransform {
@@ -81,6 +85,8 @@ struct WaveletTransformConfig {
     std::vector<double> scales;  // if empty, a default geometric set is used
     bool convert_scale_to_frequency = true;
     bool normalize_by_scale = true;
+    bool synchrosqueeze = false;  ///< reassign scales to frequency (WSST) to sharpen ridges
+    double sst_threshold = 1e-2;  ///< relative magnitude gate for reassignment
 };
 
 class WaveletTransform final : public ITimeFrequencyTransform {
