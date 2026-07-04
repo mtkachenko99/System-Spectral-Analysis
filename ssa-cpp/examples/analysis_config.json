@@ -1,0 +1,24 @@
+{
+  "input": {
+    "type": "csv-real",
+    "path": "results_demo/composite.csv",
+    "sample_rate": 2000,
+    "normalize": true,
+    "remove_dc": true
+  },
+  "transforms": {
+    "gabor": { "enabled": true, "window_size": 256, "hop_size": 64, "fft_size": 512 },
+    "adaptive_fourier": { "enabled": true, "min_window_size": 64, "max_window_size": 512 },
+    "wavelet": { "enabled": true, "wavelets": ["morlet", "haar", "mexican_hat"] },
+    "wigner_ville": { "enabled": true, "fft_size": 256 },
+    "choi_williams": { "enabled": true, "sigma": 1.0 },
+    "born_jordan": { "enabled": true }
+  },
+  "features": {
+    "energy_distribution": true,
+    "ridge_map": true,
+    "spectral_centroid": true,
+    "bandwidth": true,
+    "entropy": true
+  }
+}

@@ -1,0 +1,6 @@
+/build/
+/results/
+/results_demo/
+/smoke/
+*.o
+*.a
