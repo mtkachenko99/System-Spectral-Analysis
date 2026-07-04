@@ -24,6 +24,9 @@ FFT, JSON parser and PNG encoder are all implemented in-tree.
   Gabor/STFT, Adaptive Fourier (Chernogor min-entropy window), Continuous
   Wavelet (Morlet/Haar/Mexican-Hat), Wigner–Ville, and the Cohen-class
   Choi–Williams and Born–Jordan distributions.
+- **Synchrosqueezing** — optional frequency reassignment (FSST/WSST) for the
+  STFT, adaptive-Fourier and wavelet transforms, sharpening ridges into thin
+  instantaneous-frequency curves (enable with `--sst`).
 - **Features** — energy marginals, ridge map / local maxima, instantaneous
   frequency, spectral centroid, bandwidth, time-frequency entropy and sparsity.
 - **Digital filters** — direct-form **FIR** and transposed Direct-Form II **IIR**
@@ -63,6 +66,10 @@ ssa-cli analyze --input rtl_dump.iq --input-type iq --iq-format u8 --fs 2048000 
 
 # A single transform
 ssa-cli transform --input chirp.csv --input-type csv-real --method wigner-ville --out wvd.csv
+
+# Synchrosqueezed transforms (sharper ridges) via --sst
+ssa-cli transform --input chirp.csv --method wavelet-morlet --sst --out wsst.csv
+ssa-cli analyze  --input chirp.csv --all --sst --out results_sst
 
 # Digital filtering (FIR / IIR / LMS / RLS / Kalman) of a CSV signal
 ssa-cli filter --input chirp.csv --type fir --b 0.25,0.5,0.25 --out fir.csv

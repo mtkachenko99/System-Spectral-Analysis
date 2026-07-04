@@ -50,12 +50,15 @@ constexpr char kUsage[] =
     "analyze options:\n"
     "  --input <path> --input-type <csv-real|iq> [--fs auto|<hz>]\n"
     "  [--iq-format <u8|i8|i16|f32|f64>] [--all | --transforms a,b,c]\n"
-    "  [--normalize <none|peak|rms|zscore>] [--no-figures] --out <dir>\n"
+    "  [--normalize <none|peak|rms|zscore>] [--sst] [--no-figures] --out <dir>\n"
     "\n"
     "transform options:\n"
     "  --input <path> --input-type <csv-real|iq> --method <gabor|adaptive-fourier|\n"
     "          wavelet-morlet|wavelet-haar|wavelet-mexhat|wigner-ville|choi-williams|\n"
-    "          born-jordan> [--fs <hz>] [--no-figures] --out <file.csv>\n"
+    "          born-jordan> [--fs <hz>] [--sst] [--no-figures] --out <file.csv>\n"
+    "\n"
+    "  --sst  Synchrosqueeze the STFT/adaptive-Fourier/wavelet transform (sharper\n"
+    "         ridges via frequency reassignment). Ignored by other methods.\n"
     "\n"
     "filter options:\n"
     "  --input <file.csv> [--fs auto|<hz>] --type <fir|iir|lms|rls|kalman>\n"
@@ -405,6 +408,7 @@ int cmd_analyze(const CliArgs& a) {
     pipeline::AnalysisConfig cfg;
     if (a.has("transforms") && !a.flag("all"))
         cfg = config_from_transform_list(a.get("transforms"));
+    cfg.synchrosqueeze = a.flag("sst");
     pipeline::AnalysisPipeline pipe{cfg};
     auto res = pipe.run(signal);
     export_result(res, a.require("out"), !a.flag("no-figures"), parse_fig_options(a));
@@ -414,20 +418,28 @@ int cmd_analyze(const CliArgs& a) {
 // ---------------------------------------------------------------------------
 // single transform
 // ---------------------------------------------------------------------------
-std::unique_ptr<transforms::ITimeFrequencyTransform> make_transform(const std::string& method) {
+std::unique_ptr<transforms::ITimeFrequencyTransform> make_transform(const std::string& method,
+                                                                    bool sst = false) {
     using namespace transforms;
-    if (method == "gabor") return std::make_unique<GaborTransform>(GaborConfig{});
-    if (method == "adaptive-fourier")
-        return std::make_unique<AdaptiveFourierTransform>(AdaptiveFourierConfig{});
+    if (method == "gabor") {
+        GaborConfig c;
+        c.synchrosqueeze = sst;
+        return std::make_unique<GaborTransform>(c);
+    }
+    if (method == "adaptive-fourier") {
+        AdaptiveFourierConfig c;
+        c.synchrosqueeze = sst;
+        return std::make_unique<AdaptiveFourierTransform>(c);
+    }
     if (method == "wavelet-morlet")
         return std::make_unique<WaveletTransform>(
-            WaveletTransformConfig{WaveletKind::Morlet, {}, true, true});
+            WaveletTransformConfig{WaveletKind::Morlet, {}, true, true, sst});
     if (method == "wavelet-haar")
         return std::make_unique<WaveletTransform>(
-            WaveletTransformConfig{WaveletKind::Haar, {}, true, true});
+            WaveletTransformConfig{WaveletKind::Haar, {}, true, true, sst});
     if (method == "wavelet-mexhat")
         return std::make_unique<WaveletTransform>(
-            WaveletTransformConfig{WaveletKind::MexicanHat, {}, true, true});
+            WaveletTransformConfig{WaveletKind::MexicanHat, {}, true, true, sst});
     if (method == "wigner-ville")
         return std::make_unique<WignerVilleTransform>(WignerVilleConfig{});
     if (method == "choi-williams")
@@ -438,7 +450,7 @@ std::unique_ptr<transforms::ITimeFrequencyTransform> make_transform(const std::s
 
 int cmd_transform(const CliArgs& a) {
     auto signal = load_analytic(a);
-    auto tr = make_transform(a.require("method"));
+    auto tr = make_transform(a.require("method"), a.flag("sst"));
     auto tf = tr->compute(signal);
     const fs::path out = a.require("out");
     if (out.has_parent_path()) ensure_dir(out.parent_path());
@@ -637,6 +649,7 @@ int cmd_batch(const CliArgs& a) {
             cfg.choi_williams.sigma = tr.at("choi_williams").get_number("sigma", 1.0);
     }
 
+    cfg.synchrosqueeze = a.flag("sst");
     pipeline::AnalysisPipeline pipe{cfg};
     auto res = pipe.run(signal);
     export_result(res, a.require("out"), true, parse_fig_options(a));
@@ -663,7 +676,9 @@ int cmd_demo(const CliArgs& a) {
     io::save_signal_png(composite.samples(), fig / "composite_signal.png", fs);
 
     auto signal = preprocessing::AnalyticSignalBuilder::from_real(composite);
-    pipeline::AnalysisPipeline pipe{pipeline::AnalysisConfig{}};
+    pipeline::AnalysisConfig cfg;
+    cfg.synchrosqueeze = a.flag("sst");
+    pipeline::AnalysisPipeline pipe{cfg};
     auto res = pipe.run(signal);
     export_result(res, out, true, parse_fig_options(a));
     std::cout << "Demonstration scenario complete.\n";
@@ -678,7 +693,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::string command = argv[1];
-    const std::set<std::string> flags = {"all", "no-figures", "no-colorbar", "nlms"};
+    const std::set<std::string> flags = {"all", "no-figures", "no-colorbar", "nlms", "sst"};
     try {
         const CliArgs args{argc, argv, 2, flags};
         if (command == "help" || command == "--help" || command == "-h") {

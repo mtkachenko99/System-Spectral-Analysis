@@ -24,7 +24,7 @@ if(SSA_USE_GTEST)
     set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
 
-    add_executable(ssa_gtests gtest/test_filters.cpp)
+    add_executable(ssa_gtests gtest/test_filters.cpp gtest/test_synchrosqueeze.cpp)
     target_link_libraries(ssa_gtests PRIVATE ssa GTest::gtest_main)
     ssa_set_warnings(ssa_gtests)
 
