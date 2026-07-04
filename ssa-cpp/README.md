@@ -26,6 +26,9 @@ FFT, JSON parser and PNG encoder are all implemented in-tree.
   Choi–Williams and Born–Jordan distributions.
 - **Features** — energy marginals, ridge map / local maxima, instantaneous
   frequency, spectral centroid, bandwidth, time-frequency entropy and sparsity.
+- **Digital filters** — direct-form **FIR** and transposed Direct-Form II **IIR**
+  with user coefficients, plus adaptive **LMS/NLMS**, **RLS** and a scalar
+  **Kalman** filter.
 - **Export** — CSV, JSON, binary, `report.md`, and **PNG heatmaps**.
 
 ## Build
@@ -33,10 +36,14 @@ FFT, JSON parser and PNG encoder are all implemented in-tree.
 ```bash
 cmake --preset linux-release      # or: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build            # run the test suite
+ctest --test-dir build            # run the test suite (built-in + GoogleTest)
 ```
 
-Requires a C++20 compiler and CMake ≥ 3.20.
+Requires a C++20 compiler and CMake ≥ 3.20. The test suite combines the
+self-contained `ssa_tests` binary with a **GoogleTest** suite (`ssa_gtests`,
+fetched automatically via `FetchContent`); every case is registered with CTest.
+For a fully offline build, disable the GoogleTest suite with
+`-DSSA_USE_GTEST=OFF`.
 
 ## CLI usage
 
@@ -56,6 +63,13 @@ ssa-cli analyze --input rtl_dump.iq --input-type iq --iq-format u8 --fs 2048000 
 
 # A single transform
 ssa-cli transform --input chirp.csv --input-type csv-real --method wigner-ville --out wvd.csv
+
+# Digital filtering (FIR / IIR / LMS / RLS / Kalman) of a CSV signal
+ssa-cli filter --input chirp.csv --type fir --b 0.25,0.5,0.25 --out fir.csv
+ssa-cli filter --input chirp.csv --type iir --b 0.1 --a 1,-0.9 --out iir.csv
+ssa-cli filter --input chirp.csv --type lms --taps 16 --mu 0.5 --nlms --out lms.csv
+ssa-cli filter --input chirp.csv --type rls --taps 16 --lambda 0.99 --out rls.csv
+ssa-cli filter --input chirp.csv --type kalman --q 1e-4 --r 1e-2 --out kalman.csv
 
 # JSON-configured batch run
 ssa-cli batch --config examples/analysis_config.json --out results
@@ -89,10 +103,10 @@ Run `ssa-cli help` for the complete option list.
 ## Repository layout
 
 ```
-include/ssa/{core,io,preprocessing,generation,windows,transforms,features,pipeline,util}
+include/ssa/{core,io,preprocessing,generation,windows,transforms,features,filters,pipeline,util}
 src/...            # implementations mirroring the headers
 apps/ssa-cli/      # command-line application
-tests/             # self-contained test suite
+tests/             # built-in suite + tests/gtest/ GoogleTest suite
 examples/          # sample JSON configuration
 cmake/             # compiler options
 ```
