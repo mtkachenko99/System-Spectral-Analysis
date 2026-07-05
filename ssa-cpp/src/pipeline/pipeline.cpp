@@ -12,22 +12,34 @@ using transforms::ITimeFrequencyTransform;
 
 AnalysisResult AnalysisPipeline::run(const AnalyticSignal& signal) const {
     std::vector<std::unique_ptr<ITimeFrequencyTransform>> active;
+    const bool sst = config_.synchrosqueeze;
 
-    if (config_.compute_gabor)
-        active.push_back(std::make_unique<transforms::GaborTransform>(config_.gabor));
-    if (config_.compute_adaptive_fourier)
-        active.push_back(
-            std::make_unique<transforms::AdaptiveFourierTransform>(config_.adaptive_fourier));
+    // Wavelet config factory applying the synchrosqueezing switch.
+    const auto wavelet_cfg = [sst](transforms::WaveletKind kind) {
+        transforms::WaveletTransformConfig c{kind, {}, true, true};
+        c.synchrosqueeze = sst;
+        return c;
+    };
+
+    if (config_.compute_gabor) {
+        auto cfg = config_.gabor;
+        cfg.synchrosqueeze = sst;
+        active.push_back(std::make_unique<transforms::GaborTransform>(cfg));
+    }
+    if (config_.compute_adaptive_fourier) {
+        auto cfg = config_.adaptive_fourier;
+        cfg.synchrosqueeze = sst;
+        active.push_back(std::make_unique<transforms::AdaptiveFourierTransform>(cfg));
+    }
     if (config_.compute_wavelet_morlet)
         active.push_back(std::make_unique<transforms::WaveletTransform>(
-            transforms::WaveletTransformConfig{transforms::WaveletKind::Morlet, {}, true, true}));
+            wavelet_cfg(transforms::WaveletKind::Morlet)));
     if (config_.compute_wavelet_haar)
         active.push_back(std::make_unique<transforms::WaveletTransform>(
-            transforms::WaveletTransformConfig{transforms::WaveletKind::Haar, {}, true, true}));
+            wavelet_cfg(transforms::WaveletKind::Haar)));
     if (config_.compute_wavelet_mexican_hat)
         active.push_back(std::make_unique<transforms::WaveletTransform>(
-            transforms::WaveletTransformConfig{transforms::WaveletKind::MexicanHat, {}, true,
-                                               true}));
+            wavelet_cfg(transforms::WaveletKind::MexicanHat)));
     if (config_.compute_wigner_ville)
         active.push_back(std::make_unique<transforms::WignerVilleTransform>(config_.wigner_ville));
     if (config_.compute_choi_williams)

@@ -48,6 +48,62 @@ std::vector<double> onesided_freq_axis(std::size_t fft_size, double fs) {
     return f;
 }
 
+// --------------------------------------------------------------------------
+// Synchrosqueezing helpers
+// --------------------------------------------------------------------------
+/// One-sided complex STFT column for a frame (k = 0..fft/2).
+void stft_frame_cx(std::span<const cd> z, std::size_t start, const std::vector<double>& win,
+                   std::size_t fft_size, std::vector<cd>& out) {
+    std::vector<cd> buf(fft_size, cd{0.0, 0.0});
+    const std::size_t w = win.size();
+    for (std::size_t i = 0; i < w; ++i) {
+        const std::size_t idx = start + i;
+        if (idx < z.size()) buf[i] = z[idx] * win[i];
+    }
+    Fft::forward(buf);
+    const std::size_t half = fft_size / 2;
+    out.resize(half + 1);
+    for (std::size_t k = 0; k <= half; ++k) out[k] = buf[k];
+}
+
+/// Time derivative dg/dt of a window sampled at rate ``fs`` (central difference).
+std::vector<double> derivative_window(const std::vector<double>& w, double fs) {
+    const std::size_t n = w.size();
+    std::vector<double> d(n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+        const double prev = i > 0 ? w[i - 1] : 0.0;
+        const double next = i + 1 < n ? w[i + 1] : 0.0;
+        d[i] = fs * (next - prev) / 2.0;
+    }
+    return d;
+}
+
+/// Reassign one STFT frame in frequency (Auger-Flandrin channelised IF estimate
+/// omega_hat = omega_k - Im(S_{dg}/S_g)) and accumulate the complex coefficients
+/// into ``out_row`` (uniform frequency grid of spacing ``df``).
+void sst_reassign_frame(const std::vector<cd>& sg, const std::vector<cd>& sdg, double df,
+                        double gate, std::vector<cd>& out_row) {
+    const std::size_t cols = sg.size();
+    for (std::size_t k = 0; k < cols; ++k) {
+        const cd s = sg[k];
+        if (std::abs(s) <= gate) continue;
+        const double fk = static_cast<double>(k) * df;
+        const double f_inst = fk - std::imag(sdg[k] / s) / (2.0 * kPi);
+        const long l = std::lround(f_inst / df);
+        if (l >= 0 && static_cast<std::size_t>(l) < cols) out_row[static_cast<std::size_t>(l)] += s;
+    }
+}
+
+/// Index of the frequency in the ascending axis ``f`` closest to ``v``.
+std::size_t nearest_freq_index(const std::vector<double>& f, double v) {
+    auto it = std::lower_bound(f.begin(), f.end(), v);
+    if (it == f.begin()) return 0;
+    if (it == f.end()) return f.size() - 1;
+    const std::size_t hi = static_cast<std::size_t>(it - f.begin());
+    const std::size_t lo = hi - 1;
+    return (v - f[lo] <= f[hi] - v) ? lo : hi;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -64,18 +120,44 @@ TimeFrequencyMatrix GaborTransform::compute(const AnalyticSignal& signal) const 
 
     const auto freq = onesided_freq_axis(fft, fs);
     const std::size_t cols = freq.size();
-    std::vector<double> time(frames), values(frames * cols);
-    std::vector<double> col;
-    for (std::size_t fr = 0; fr < frames; ++fr) {
-        const std::size_t start = fr * config_.hop_size;
-        time[fr] = (static_cast<double>(start) + config_.window_size / 2.0) / fs;
-        stft_frame(z, start, win, fft, col);
-        for (std::size_t k = 0; k < cols; ++k) values[fr * cols + k] = col[k];
+    std::vector<double> time(frames), values(frames * cols, 0.0);
+
+    if (config_.synchrosqueeze) {
+        const auto dwin = derivative_window(win, fs);
+        const double df = fs / static_cast<double>(fft);
+        std::vector<std::vector<cd>> sg(frames), sdg(frames);
+        std::vector<cd> cg, cdg;
+        double max_mag = 0.0;
+        for (std::size_t fr = 0; fr < frames; ++fr) {
+            const std::size_t start = fr * config_.hop_size;
+            time[fr] = (static_cast<double>(start) + config_.window_size / 2.0) / fs;
+            stft_frame_cx(z, start, win, fft, cg);
+            stft_frame_cx(z, start, dwin, fft, cdg);
+            for (const cd& v : cg) max_mag = std::max(max_mag, std::abs(v));
+            sg[fr] = cg;
+            sdg[fr] = cdg;
+        }
+        const double gate = config_.sst_threshold * max_mag;
+        std::vector<cd> row(cols);
+        for (std::size_t fr = 0; fr < frames; ++fr) {
+            std::fill(row.begin(), row.end(), cd{0.0, 0.0});
+            sst_reassign_frame(sg[fr], sdg[fr], df, gate, row);
+            for (std::size_t k = 0; k < cols; ++k) values[fr * cols + k] = std::abs(row[k]);
+        }
+    } else {
+        std::vector<double> col;
+        for (std::size_t fr = 0; fr < frames; ++fr) {
+            const std::size_t start = fr * config_.hop_size;
+            time[fr] = (static_cast<double>(start) + config_.window_size / 2.0) / fs;
+            stft_frame(z, start, win, fft, col);
+            for (std::size_t k = 0; k < cols; ++k) values[fr * cols + k] = col[k];
+        }
     }
     TimeFrequencyMatrix tf{std::move(time), freq, std::move(values), frames, cols};
     tf.name = "gabor";
     tf.metadata["window"] = windows::to_string(config_.window);
     tf.metadata["fft_size"] = std::to_string(fft);
+    if (config_.synchrosqueeze) tf.metadata["synchrosqueezed"] = "true";
     return tf;
 }
 
@@ -94,44 +176,77 @@ TimeFrequencyMatrix AdaptiveFourierTransform::compute(const AnalyticSignal& sign
 
     const auto freq = onesided_freq_axis(fft, fs);
     const std::size_t cols = freq.size();
+    const double df = fs / static_cast<double>(fft);
     std::vector<double> time(frames), values(frames * cols, 0.0);
-    std::vector<double> col, best;
+    std::vector<cd> cg, cdg;
 
-    const auto entropy = [](const std::vector<double>& s) {
+    // Shannon entropy of a spectrum's normalised energy (lower = concentrated).
+    const auto entropy = [](const std::vector<cd>& s) {
         double total = 0.0;
-        for (double v : s) total += v * v;
+        for (const cd& v : s) total += std::norm(v);
         if (total <= 0.0) return 0.0;
         double h = 0.0;
-        for (double v : s) {
-            const double p = v * v / total;
+        for (const cd& v : s) {
+            const double p = std::norm(v) / total;
             if (p > 0.0) h -= p * std::log(p);
         }
         return h;
     };
 
+    std::vector<std::vector<cd>> best_sg, best_sdg;
+    if (config_.synchrosqueeze) {
+        best_sg.resize(frames);
+        best_sdg.resize(frames);
+    }
+    double max_mag = 0.0;
+
     for (std::size_t fr = 0; fr < frames; ++fr) {
         const std::size_t center = fr * hop + config_.max_window_size / 2;
         time[fr] = static_cast<double>(center) / fs;
         double best_entropy = 1e300;
+        std::vector<cd> best_cg, best_cdg;
         for (std::size_t w = config_.min_window_size; w <= config_.max_window_size;
              w += std::max<std::size_t>(1, config_.window_step)) {
             const std::size_t start = center >= w / 2 ? center - w / 2 : 0;
             if (start + w > z.size()) continue;
             const auto win = windows::make_window(WindowType::Hann, w, true);
-            stft_frame(z, start, win, fft, col);
-            const double e = entropy(col);
+            stft_frame_cx(z, start, win, fft, cg);
+            const double e = entropy(cg);
             if (e < best_entropy) {
                 best_entropy = e;
-                best = col;
+                best_cg = cg;
+                if (config_.synchrosqueeze) {
+                    stft_frame_cx(z, start, derivative_window(win, fs), fft, cdg);
+                    best_cdg = cdg;
+                }
             }
         }
-        if (!best.empty())
-            for (std::size_t k = 0; k < cols; ++k) values[fr * cols + k] = best[k];
+        if (best_cg.empty()) continue;
+        if (config_.synchrosqueeze) {
+            for (const cd& v : best_cg) max_mag = std::max(max_mag, std::abs(v));
+            best_sg[fr] = std::move(best_cg);
+            best_sdg[fr] = std::move(best_cdg);
+        } else {
+            for (std::size_t k = 0; k < cols; ++k) values[fr * cols + k] = std::abs(best_cg[k]);
+        }
     }
+
+    if (config_.synchrosqueeze) {
+        const double gate = config_.sst_threshold * max_mag;
+        std::vector<cd> row(cols);
+        for (std::size_t fr = 0; fr < frames; ++fr) {
+            if (best_sg[fr].empty()) continue;
+            std::fill(row.begin(), row.end(), cd{0.0, 0.0});
+            sst_reassign_frame(best_sg[fr], best_sdg[fr], df, gate, row);
+            for (std::size_t k = 0; k < cols; ++k) values[fr * cols + k] = std::abs(row[k]);
+        }
+    }
+
     TimeFrequencyMatrix tf{std::move(time), freq, std::move(values), frames, cols};
     tf.name = "adaptive_fourier";
     tf.metadata["method"] = "chernogor_min_entropy_window";
     tf.metadata["fft_size"] = std::to_string(fft);
+    if (config_.synchrosqueeze) tf.metadata["synchrosqueezed"] = "true";
     return tf;
 }
 
@@ -240,6 +355,10 @@ TimeFrequencyMatrix WaveletTransform::compute(const AnalyticSignal& signal) cons
 
     std::vector<double> values(n * cols, 0.0);
     std::vector<cd> prod(nfft);
+    // Complex CWT retained only when synchrosqueezing (row-major n x cols).
+    std::vector<cd> cwt;
+    if (config_.synchrosqueeze) cwt.assign(n * cols, cd{0.0, 0.0});
+
     for (std::size_t s = 0; s < cols; ++s) {
         const double a = scales[s];
         const double norm = config_.normalize_by_scale ? std::sqrt(2.0 * kPi * a / dt) : 1.0;
@@ -248,12 +367,39 @@ TimeFrequencyMatrix WaveletTransform::compute(const AnalyticSignal& signal) cons
             prod[k] = xhat[k] * std::conj(daughter);
         }
         Fft::inverse(prod);
-        for (std::size_t i = 0; i < n; ++i) values[i * cols + s] = std::abs(prod[i]);
+        if (config_.synchrosqueeze)
+            for (std::size_t i = 0; i < n; ++i) cwt[i * cols + s] = prod[i];
+        else
+            for (std::size_t i = 0; i < n; ++i) values[i * cols + s] = std::abs(prod[i]);
     }
+
+    if (config_.synchrosqueeze) {
+        double max_mag = 0.0;
+        for (const cd& v : cwt) max_mag = std::max(max_mag, std::abs(v));
+        const double gate = config_.sst_threshold * max_mag;
+        // Reassign each (time, scale) to the instantaneous frequency obtained
+        // from the time-derivative of the phase: f = Im(dW/db / W) / (2 pi).
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::size_t ip = (i + 1 < n) ? i + 1 : i;
+            const std::size_t im = (i > 0) ? i - 1 : i;
+            const double span = static_cast<double>(ip - im) * dt;
+            for (std::size_t s = 0; s < cols; ++s) {
+                const cd w = cwt[i * cols + s];
+                if (std::abs(w) <= gate || span <= 0.0) continue;
+                const cd dw = (cwt[ip * cols + s] - cwt[im * cols + s]) / span;
+                const double f_inst = std::imag(dw / w) / (2.0 * kPi);
+                if (!(f_inst > 0.0)) continue;
+                const std::size_t l = nearest_freq_index(freq, f_inst);
+                values[i * cols + l] += std::abs(w);
+            }
+        }
+    }
+
     TimeFrequencyMatrix tf{std::move(time), std::move(freq), std::move(values), n, cols};
     tf.name = name();
     tf.metadata["wavelet"] = to_string(config_.wavelet);
     tf.metadata["num_scales"] = std::to_string(cols);
+    if (config_.synchrosqueeze) tf.metadata["synchrosqueezed"] = "true";
     return tf;
 }
 

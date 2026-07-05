@@ -10,6 +10,7 @@
 
 #include "cli_args.hpp"
 #include "ssa/features/parameter_extractor.hpp"
+#include "ssa/filters/filters.hpp"
 #include "ssa/generation/generators.hpp"
 #include "ssa/io/csv_reader.hpp"
 #include "ssa/io/exporters.hpp"
@@ -35,6 +36,7 @@ constexpr char kUsage[] =
     "  generate    Generate a synthetic signal to CSV.\n"
     "  analyze     Run the full transform/feature pipeline on an input signal.\n"
     "  transform   Run a single transform and export its matrix.\n"
+    "  filter      Apply a digital filter (FIR/IIR/LMS/RLS/Kalman) to a signal.\n"
     "  batch       Run an analysis described by a JSON config file.\n"
     "  demo        Run the reference demonstration scenario.\n"
     "  help        Show this message.\n"
@@ -48,12 +50,25 @@ constexpr char kUsage[] =
     "analyze options:\n"
     "  --input <path> --input-type <csv-real|iq> [--fs auto|<hz>]\n"
     "  [--iq-format <u8|i8|i16|f32|f64>] [--all | --transforms a,b,c]\n"
-    "  [--normalize <none|peak|rms|zscore>] [--no-figures] --out <dir>\n"
+    "  [--normalize <none|peak|rms|zscore>] [--sst] [--no-figures] --out <dir>\n"
     "\n"
     "transform options:\n"
     "  --input <path> --input-type <csv-real|iq> --method <gabor|adaptive-fourier|\n"
     "          wavelet-morlet|wavelet-haar|wavelet-mexhat|wigner-ville|choi-williams|\n"
-    "          born-jordan> [--fs <hz>] [--no-figures] --out <file.csv>\n"
+    "          born-jordan> [--fs <hz>] [--sst] [--no-figures] --out <file.csv>\n"
+    "\n"
+    "  --sst  Synchrosqueeze the STFT/adaptive-Fourier/wavelet transform (sharper\n"
+    "         ridges via frequency reassignment). Ignored by other methods.\n"
+    "\n"
+    "filter options:\n"
+    "  --input <file.csv> [--fs auto|<hz>] --type <fir|iir|lms|rls|kalman>\n"
+    "  --out <file.csv> [--no-figures]\n"
+    "    fir     : --b b0,b1,...                 (feed-forward coefficients)\n"
+    "    iir     : --b b0,b1,... --a a0,a1,...   (a normalised by a0)\n"
+    "    lms     : --taps N --mu <val> [--nlms] [--desired <file.csv>]\n"
+    "    rls     : --taps N [--lambda 0.99] [--delta 100] [--desired <file.csv>]\n"
+    "    kalman  : [--q 1e-4] [--r 1e-2] [--kalman-a 1] [--kalman-h 1]\n"
+    "  (adaptive filters default the desired signal to the input if omitted)\n"
     "\n"
     "batch options:\n"
     "  --config <config.json> --out <dir>\n"
@@ -393,6 +408,7 @@ int cmd_analyze(const CliArgs& a) {
     pipeline::AnalysisConfig cfg;
     if (a.has("transforms") && !a.flag("all"))
         cfg = config_from_transform_list(a.get("transforms"));
+    cfg.synchrosqueeze = a.flag("sst");
     pipeline::AnalysisPipeline pipe{cfg};
     auto res = pipe.run(signal);
     export_result(res, a.require("out"), !a.flag("no-figures"), parse_fig_options(a));
@@ -402,20 +418,28 @@ int cmd_analyze(const CliArgs& a) {
 // ---------------------------------------------------------------------------
 // single transform
 // ---------------------------------------------------------------------------
-std::unique_ptr<transforms::ITimeFrequencyTransform> make_transform(const std::string& method) {
+std::unique_ptr<transforms::ITimeFrequencyTransform> make_transform(const std::string& method,
+                                                                    bool sst = false) {
     using namespace transforms;
-    if (method == "gabor") return std::make_unique<GaborTransform>(GaborConfig{});
-    if (method == "adaptive-fourier")
-        return std::make_unique<AdaptiveFourierTransform>(AdaptiveFourierConfig{});
+    if (method == "gabor") {
+        GaborConfig c;
+        c.synchrosqueeze = sst;
+        return std::make_unique<GaborTransform>(c);
+    }
+    if (method == "adaptive-fourier") {
+        AdaptiveFourierConfig c;
+        c.synchrosqueeze = sst;
+        return std::make_unique<AdaptiveFourierTransform>(c);
+    }
     if (method == "wavelet-morlet")
         return std::make_unique<WaveletTransform>(
-            WaveletTransformConfig{WaveletKind::Morlet, {}, true, true});
+            WaveletTransformConfig{WaveletKind::Morlet, {}, true, true, sst});
     if (method == "wavelet-haar")
         return std::make_unique<WaveletTransform>(
-            WaveletTransformConfig{WaveletKind::Haar, {}, true, true});
+            WaveletTransformConfig{WaveletKind::Haar, {}, true, true, sst});
     if (method == "wavelet-mexhat")
         return std::make_unique<WaveletTransform>(
-            WaveletTransformConfig{WaveletKind::MexicanHat, {}, true, true});
+            WaveletTransformConfig{WaveletKind::MexicanHat, {}, true, true, sst});
     if (method == "wigner-ville")
         return std::make_unique<WignerVilleTransform>(WignerVilleConfig{});
     if (method == "choi-williams")
@@ -426,7 +450,7 @@ std::unique_ptr<transforms::ITimeFrequencyTransform> make_transform(const std::s
 
 int cmd_transform(const CliArgs& a) {
     auto signal = load_analytic(a);
-    auto tr = make_transform(a.require("method"));
+    auto tr = make_transform(a.require("method"), a.flag("sst"));
     auto tf = tr->compute(signal);
     const fs::path out = a.require("out");
     if (out.has_parent_path()) ensure_dir(out.parent_path());
@@ -439,6 +463,135 @@ int cmd_transform(const CliArgs& a) {
     }
     std::cout << "Transform '" << tf.name << "' (" << tf.rows() << "x" << tf.cols() << ") -> "
               << out.string() << '\n';
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// filter (FIR / IIR / LMS / RLS / Kalman)
+// ---------------------------------------------------------------------------
+/// Parse a comma-separated list of doubles ("0.5,0.5,-0.1").
+std::vector<double> parse_doubles(const std::string& csv) {
+    std::vector<double> out;
+    std::stringstream ss(csv);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        // Trim surrounding whitespace.
+        const auto b = tok.find_first_not_of(" \t");
+        const auto e = tok.find_last_not_of(" \t");
+        if (b == std::string::npos) continue;
+        out.push_back(std::stod(tok.substr(b, e - b + 1)));
+    }
+    if (out.empty()) throw std::runtime_error("Empty coefficient list");
+    return out;
+}
+
+/// Read the value column of a CSV signal (sample rate inferred when possible).
+core::RealSignal read_real_csv(const std::string& path, const std::string& fs_opt) {
+    io::CsvSignalReaderConfig cfg;
+    cfg.infer_sample_rate = (fs_opt == "auto");
+    if (fs_opt != "auto") cfg.fallback_sample_rate_hz = std::stod(fs_opt);
+    return io::CsvSignalReader{cfg}.read(path);
+}
+
+void write_filter_csv(const fs::path& path, double fs, std::span<const double> input,
+                      std::span<const double> output, const std::string& out_label,
+                      std::span<const double> extra = {}, const std::string& extra_label = "") {
+    std::ofstream f(path);
+    if (!f) throw std::runtime_error("Cannot write " + path.string());
+    f << "time,input," << out_label;
+    if (!extra.empty()) f << ',' << extra_label;
+    f << '\n';
+    const double dt = fs > 0.0 ? 1.0 / fs : 1.0;
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        f << static_cast<double>(i) * dt << ',' << input[i] << ',' << output[i];
+        if (!extra.empty()) f << ',' << extra[i];
+        f << '\n';
+    }
+}
+
+int cmd_filter(const CliArgs& a) {
+    const std::string type = a.require("type");
+    const auto sig = read_real_csv(a.require("input"), a.get("fs", "auto"));
+    const double fs = sig.sampling().sample_rate_hz;
+    const auto x = sig.samples();
+
+    std::vector<double> output;
+    std::vector<double> extra;  // optional error / desired trace
+    std::string out_label = "output";
+    std::string extra_label;
+
+    if (type == "fir") {
+        filters::FirFilter flt{parse_doubles(a.require("b"))};
+        output = flt.process(x);
+    } else if (type == "iir") {
+        filters::IirFilter flt{parse_doubles(a.require("b")),
+                               a.has("a") ? parse_doubles(a.get("a")) : std::vector<double>{1.0}};
+        output = flt.process(x);
+    } else if (type == "lms" || type == "rls") {
+        // Desired signal: explicit CSV or the input itself (self-prediction).
+        std::vector<double> desired;
+        if (a.has("desired")) {
+            auto d = read_real_csv(a.get("desired"), a.get("fs", "auto"));
+            desired.assign(d.samples().begin(), d.samples().end());
+            desired.resize(x.size(), 0.0);
+        } else {
+            desired.assign(x.begin(), x.end());
+        }
+        filters::AdaptiveResult r;
+        if (type == "lms") {
+            filters::LmsFilter flt{a.get_size("taps", 16), a.get_double("mu", 0.01),
+                                   a.flag("nlms")};
+            r = flt.run(x, desired);
+        } else {
+            filters::RlsFilter flt{a.get_size("taps", 16), a.get_double("lambda", 0.99),
+                                   a.get_double("delta", 100.0)};
+            r = flt.run(x, desired);
+        }
+        output = std::move(r.output);
+        extra = std::move(r.error);
+        extra_label = "error";
+    } else if (type == "kalman") {
+        filters::KalmanFilter1D::Config cfg;
+        cfg.process_noise = a.get_double("q", 1e-4);
+        cfg.measurement_noise = a.get_double("r", 1e-2);
+        cfg.transition = a.get_double("kalman-a", 1.0);
+        cfg.observation = a.get_double("kalman-h", 1.0);
+        cfg.initial_estimate = x.empty() ? 0.0 : x[0];
+        filters::KalmanFilter1D flt{cfg};
+        output = flt.run(x);
+        out_label = "estimate";
+    } else {
+        throw std::runtime_error("Unknown --type: " + type);
+    }
+
+    const fs::path out = a.require("out");
+    if (out.has_parent_path()) ensure_dir(out.parent_path());
+    write_filter_csv(out, fs, x, output, out_label, extra, extra_label);
+
+    if (!a.flag("no-figures")) {
+        const fs::path fig = figures_dir(out.has_parent_path() ? out.parent_path() : fs::path("."));
+        io::LinePanel p;
+        p.title = type + " FILTER";
+        p.x_label = "TIME, S";
+        p.y_label = "AMPLITUDE";
+        p.y_is_frequency = false;
+        const double dt = fs > 0.0 ? 1.0 / fs : 1.0;
+        std::vector<double> t(x.size());
+        for (std::size_t i = 0; i < x.size(); ++i) t[i] = static_cast<double>(i) * dt;
+        io::Curve ci{"input", {}, {}, io::Rgb{170, 170, 170}};
+        ci.x = t;
+        ci.y.assign(x.begin(), x.end());
+        io::Curve co{out_label, {}, {}, io::Rgb{40, 110, 200}};
+        co.x = t;
+        co.y = output;
+        p.curves.push_back(std::move(ci));
+        p.curves.push_back(std::move(co));
+        const fs::path fp = fig / (out.stem().string() + "_filter.png");
+        io::save_line_block("", {p}, 1, fp, parse_fig_options(a));
+        std::cout << "Figure: " << fp.string() << '\n';
+    }
+
+    std::cout << "Filtered " << x.size() << " samples (" << type << ") -> " << out.string() << '\n';
     return 0;
 }
 
@@ -496,6 +649,7 @@ int cmd_batch(const CliArgs& a) {
             cfg.choi_williams.sigma = tr.at("choi_williams").get_number("sigma", 1.0);
     }
 
+    cfg.synchrosqueeze = a.flag("sst");
     pipeline::AnalysisPipeline pipe{cfg};
     auto res = pipe.run(signal);
     export_result(res, a.require("out"), true, parse_fig_options(a));
@@ -522,7 +676,9 @@ int cmd_demo(const CliArgs& a) {
     io::save_signal_png(composite.samples(), fig / "composite_signal.png", fs);
 
     auto signal = preprocessing::AnalyticSignalBuilder::from_real(composite);
-    pipeline::AnalysisPipeline pipe{pipeline::AnalysisConfig{}};
+    pipeline::AnalysisConfig cfg;
+    cfg.synchrosqueeze = a.flag("sst");
+    pipeline::AnalysisPipeline pipe{cfg};
     auto res = pipe.run(signal);
     export_result(res, out, true, parse_fig_options(a));
     std::cout << "Demonstration scenario complete.\n";
@@ -537,7 +693,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::string command = argv[1];
-    const std::set<std::string> flags = {"all", "no-figures", "no-colorbar"};
+    const std::set<std::string> flags = {"all", "no-figures", "no-colorbar", "nlms", "sst"};
     try {
         const CliArgs args{argc, argv, 2, flags};
         if (command == "help" || command == "--help" || command == "-h") {
@@ -547,6 +703,7 @@ int main(int argc, char** argv) {
         if (command == "generate") return cmd_generate(args);
         if (command == "analyze") return cmd_analyze(args);
         if (command == "transform") return cmd_transform(args);
+        if (command == "filter") return cmd_filter(args);
         if (command == "batch") return cmd_batch(args);
         if (command == "demo") return cmd_demo(args);
         std::cerr << "Unknown command: " << command << "\n\n" << kUsage;
